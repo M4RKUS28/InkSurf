@@ -1163,8 +1163,8 @@ static void ts_process_frame(nsfb_t *nsfb)
 
     /* elengedés */
     if (frame_down == 0 && g_down) {
-        if (g_swallow) {
-            /* this touch only showed or dismissed the overlay toolbar */
+        if (g_swallow || (kfb_fs && !tbar_shown && !g_scrolling && g_start_y < KFB_FS_EDGE && g_moved > TAP_MAX_MOVE)) {
+            /* this touch only showed or dismissed the overlay toolbar (or was a too short pull) */
         } else if (g_start_y < KFB_TB_ZONE) {
             /* eszköztár-koppintás (nem húzás): a megfelelő gomb */
             if (!g_scrolling && !g_min_fired) {
