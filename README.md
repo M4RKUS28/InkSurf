@@ -40,6 +40,20 @@ conversion.
 4. (Optional) For VPN, drop your own `.ovpn` + `.auth` into `inksurf.koplugin/vpn/`
    — see `vpn/README.txt`. **No VPN credentials are shipped in this repo.**
 
+## Kindle Paperwhite 2 port (branch `pw2-port`)
+Experimental port for i.MX6SL Kindles (Paperwhite 2, 6th gen). Tested only under
+`qemu-arm` with a simulated 758x1024 framebuffer, **not yet on a real device**.
+
+- `build.sh`: picks the i.MX (`mxc_epdc_fb`) or MTK e-ink update call at runtime.
+- `wb_netsurf.lua`: takes the screen size from KOReader.
+- `.github/workflows/build-pw2.yml`: builds with the prebuilt koxtoolchain `kindlepw2`
+  toolchain and uploads `inksurf-pw2.zip`. Pushing a `pw2-v*` tag also publishes it as
+  a pre-release.
+
+The binaries committed in `inksurf.koplugin/bin/` are still the MTK/`kindlehf` ones and
+do not run on a Paperwhite 2. Use the zip from the workflow or from Releases.
+`aria2c` and `openvpn` in that zip are the unchanged originals and untested there.
+
 ## Build the engine yourself
 The NetSurf binary is built by `build.sh` via GitHub Actions
 (`.github/workflows/build.yml`), using a `koxtoolchain` `kindlehf` cross-toolchain

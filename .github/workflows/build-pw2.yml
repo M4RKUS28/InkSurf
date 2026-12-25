@@ -1,0 +1,81 @@
+name: PW2 build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [ 'build.sh', 'inksurf.koplugin/**', '.github/workflows/build-pw2.yml' ]
+  push:
+    branches: [ pw2-port ]
+    tags: [ 'pw2-v*' ]
+
+permissions:
+  contents: read
+
+env:
+  TUPLE: arm-kindlepw2-linux-gnueabi
+  TC_URL: https://github.com/koreader/koxtoolchain/releases/download/2026.08/kindlepw2.tar.zst
+  TC_SHA256: 84bc8b4143796ba0c9e6306aefc596ca2e2685cf9174a285bb14f36425de8104
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git autoconf automake libtool libtool-bin \
+            bison flex texinfo gperf pkg-config python3 unzip zip curl file zstd \
+            libpng-dev zlib1g-dev
+
+      - name: Install toolchain
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tc.tar.zst" "$TC_URL"
+          echo "$TC_SHA256  $RUNNER_TEMP/tc.tar.zst" | sha256sum -c
+          tar --zstd -xf "$RUNNER_TEMP/tc.tar.zst" -C "$HOME"
+          echo "$HOME/x-tools/$TUPLE/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: TARGET_TUPLE="$TUPLE" JOBS="$(nproc)" bash build.sh
+
+      - name: Check ABI
+        run: |
+          for b in netsurf fbink mobitool; do
+            file "out/$b"
+            "$TUPLE-readelf" -l "out/$b" | grep -q '/lib/ld-linux.so.3]'
+          done
+
+      - name: Package plugin
+        run: |
+          mkdir pkg
+          cp -r inksurf.koplugin pkg/
+          cp LICENSE THIRD_PARTY_NOTICES.md pkg/inksurf.koplugin/
+          cp out/netsurf out/fbink out/mobitool pkg/inksurf.koplugin/bin/
+          rm -rf pkg/inksurf.koplugin/bin/res
+          cp -r out/res pkg/inksurf.koplugin/bin/res
+          cd pkg && zip -qr ../inksurf-pw2.zip inksurf.koplugin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inksurf-pw2
+          path: inksurf-pw2.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/pw2-v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: inksurf-pw2
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" inksurf-pw2.zip --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --title "InkSurf $GITHUB_REF_NAME" \
+            --notes "Experimental Paperwhite 2 build. Not yet tested on a real device."
