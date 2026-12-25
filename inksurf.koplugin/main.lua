@@ -749,6 +749,16 @@ function WebBrowser:addToMainMenu(menu_items)
                         end,
                     },
                     {
+                        text = "NetSurf: fullscreen",
+                        help_text = "The page uses the whole screen. Swipe down from the top edge to show the toolbar; swipe down on the toolbar for the KOReader menu. Applies the next time the browser is started.",
+                        checked_func = function() return self.settings:readSetting("netsurf_fullscreen") == true end,
+                        keep_menu_open = true,
+                        callback = function()
+                            self.settings:saveSetting("netsurf_fullscreen", not (self.settings:readSetting("netsurf_fullscreen") == true))
+                            self.settings:flush()
+                        end,
+                    },
+                    {
                         text = S("NetSurf: reklámtiltás (hosts)"),
                         help_text = S("A NetSurf motorra vonatkozik. A reklám-domaineket futás idejére a rendszer hosts-fájljához adja (0.0.0.0), majd visszaállítja."),
                         checked_func = function() return self.settings:readSetting("netsurf_hosts_adblock") ~= false end,
