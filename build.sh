@@ -232,9 +232,58 @@ struct mtk_update_data {
 #define MTK_TEMP_AMBIENT    0x1000
 #define MXCFB_SEND_UPDATE_MTK _IOW('F', 0x2E, struct mtk_update_data)
 
+/* ---- i.MX (mxc_epdc_fb) e-ink update: Touch .. Oasis 1, incl. Paperwhite 2 ----
+ * Source: FBInk/eink/mxcfb-kindle.h. Same ioctl number as MTK, but another struct
+ * layout, and the _IOW encodes the size. */
+struct mxc_update_data {
+    struct mtk_rect        update_region;
+    uint32_t               waveform_mode;
+    uint32_t               update_mode;
+    uint32_t               update_marker;
+    uint32_t               hist_bw_waveform_mode;
+    uint32_t               hist_gray_waveform_mode;
+    int32_t                temp;
+    uint32_t               flags;
+    struct mtk_alt_buffer  alt_buffer_data;
+};
+#define MXC_WAVEFORM_DU        1
+#define MXC_WAVEFORM_GC16      2
+#define MXC_WAVEFORM_GC16_FAST 3
+#define MXC_WAVEFORM_AUTO      257
+#define MXC_TEMP_AUTO          0x1001
+#define MXCFB_SEND_UPDATE_MXC _IOW('F', 0x2E, struct mxc_update_data)
+
+static int      epdc_is_mxc = 0;     /* 1: i.MX EPDC, 0: MTK hwtcon */
 static int      mtk_ok = 1;          /* 0: az ioctl nem megy, marad az fbink hurok */
 static uint32_t mtk_marker = 0;
 static int      mtk_logged = 0;      /* az első ioctl eredményét naplózzuk */
+
+static int epdc_send(int x, int y, int w, int h, int gc16, int full)
+{
+    if (epdc_is_mxc) {
+        struct mxc_update_data u;
+        memset(&u, 0, sizeof(u));
+        u.update_region.left = (uint32_t)x;  u.update_region.top = (uint32_t)y;
+        u.update_region.width = (uint32_t)w; u.update_region.height = (uint32_t)h;
+        u.waveform_mode = gc16 ? MXC_WAVEFORM_GC16 : MXC_WAVEFORM_AUTO;
+        u.update_mode   = full ? MTK_UPDATE_FULL : MTK_UPDATE_PARTIAL;
+        u.update_marker = ++mtk_marker;
+        u.hist_bw_waveform_mode   = MXC_WAVEFORM_DU;
+        u.hist_gray_waveform_mode = gc16 ? MXC_WAVEFORM_GC16 : MXC_WAVEFORM_GC16_FAST;
+        u.temp = MXC_TEMP_AUTO;
+        return ioctl(kfb_fd, MXCFB_SEND_UPDATE_MXC, &u);
+    } else {
+        struct mtk_update_data u;
+        memset(&u, 0, sizeof(u));
+        u.update_region.left = (uint32_t)x;  u.update_region.top = (uint32_t)y;
+        u.update_region.width = (uint32_t)w; u.update_region.height = (uint32_t)h;
+        u.waveform_mode = gc16 ? MTK_WAVEFORM_GC16 : MTK_WAVEFORM_AUTO;
+        u.update_mode   = full ? MTK_UPDATE_FULL : MTK_UPDATE_PARTIAL;
+        u.update_marker = ++mtk_marker;
+        u.temp = MTK_TEMP_AMBIENT;
+        return ioctl(kfb_fd, MXCFB_SEND_UPDATE_MTK, &u);
+    }
+}
 
 /* ---- minimalizálás (SIGSTOP) / folytatás (SIGCONT) ----
  * A böngésző a háttérben "megfagy" (a KOReader ilyenkor visszakapja a képernyőt és
@@ -485,6 +534,8 @@ static int kindle_initialise(nsfb_t *nsfb)
     kfb_bpp     = (vinfo.bits_per_pixel > 0) ? (int)vinfo.bits_per_pixel : 8;
     kfb_bytespp = kfb_bpp / 8;
     if (kfb_bytespp < 1) kfb_bytespp = 1;
+    epdc_is_mxc = strncmp(finfo.id, "mxc_epdc", 8) == 0;
+    ktlog("FB id: %.16s -> %s", finfo.id, epdc_is_mxc ? "mxc" : "mtk");
     ktlog("FB: xres=%u yres=%u bpp=%d bytespp=%d line_length=%d",
           vinfo.xres, vinfo.yres, kfb_bpp, kfb_bytespp, kfb_linelen);
     if (kfb_bytespp >= 3) {
@@ -566,23 +617,15 @@ static int kindle_update(nsfb_t *nsfb, nsfb_bbox_t *box)
 
     /* a megrajzolt régió azonnali e-ink frissítése (nincs külső pollozó hurok) */
     if (mtk_ok) {
-        struct mtk_update_data u;
         int big = ((x1 - x0) * (y1 - y0)) > (nsfb->width * nsfb->height / 2);
-        memset(&u, 0, sizeof(u));
-        u.update_region.left   = (uint32_t)((x0 == 0) ? 0 : (x0 + KFB_GUTTER));
-        u.update_region.top    = (uint32_t)(y0 + KFB_TBAR_H);
-        u.update_region.width  = (uint32_t)((x0 == 0) ? ((x1 - x0) + KFB_GUTTER) : (x1 - x0));
-        u.update_region.height = (uint32_t)(y1 - y0);
-        u.waveform_mode = MTK_WAVEFORM_AUTO;
+        int ux = (x0 == 0) ? 0 : (x0 + KFB_GUTTER);
+        int uw = (x0 == 0) ? ((x1 - x0) + KFB_GUTTER) : (x1 - x0);
         /* nagy terület (oldalbetöltés) -> teljes, tiszta frissítés; kicsi -> gyors részleges */
-        u.update_mode   = big ? MTK_UPDATE_FULL : MTK_UPDATE_PARTIAL;
-        u.update_marker = ++mtk_marker;
-        u.temp          = MTK_TEMP_AMBIENT;
-        if (ioctl(kfb_fd, MXCFB_SEND_UPDATE_MTK, &u) < 0) {
-            if (!mtk_logged) { ktlog("MXCFB_SEND_UPDATE_MTK HIBA (errno=%d) -> marad az fbink hurok", errno); mtk_logged = 1; }
+        if (epdc_send(ux, y0 + KFB_TBAR_H, uw, y1 - y0, 0, big) < 0) {
+            if (!mtk_logged) { ktlog("EPDC update (%s) HIBA (errno=%d) -> marad az fbink hurok", epdc_is_mxc ? "mxc" : "mtk", errno); mtk_logged = 1; }
             mtk_ok = 0;   /* nem megy: marad az fbink tartalék */
         } else if (!mtk_logged) {
-            ktlog("MXCFB_SEND_UPDATE_MTK OK (refresh-on-draw aktiv)");
+            ktlog("EPDC update (%s) OK (refresh-on-draw aktiv)", epdc_is_mxc ? "mxc" : "mtk");
             mtk_logged = 1;
         }
     }
@@ -593,15 +636,8 @@ static int kindle_update(nsfb_t *nsfb, nsfb_bbox_t *box)
 /* ---------- eszköztár-rajzolás (8bpp: fehér=0xFF, fekete=0x00) ---------- */
 static void kfb_mtk_update(int x, int y, int w, int h, int full)
 {
-    struct mtk_update_data u;
     if (!mtk_ok) return;
-    memset(&u, 0, sizeof(u));
-    u.update_region.left = (uint32_t)x; u.update_region.top = (uint32_t)y;
-    u.update_region.width = (uint32_t)w; u.update_region.height = (uint32_t)h;
-    u.waveform_mode = full ? MTK_WAVEFORM_GC16 : MTK_WAVEFORM_AUTO;
-    u.update_mode   = full ? MTK_UPDATE_FULL : MTK_UPDATE_PARTIAL;
-    u.update_marker = ++mtk_marker; u.temp = MTK_TEMP_AMBIENT;
-    if (ioctl(kfb_fd, MXCFB_SEND_UPDATE_MTK, &u) < 0) mtk_ok = 0;
+    if (epdc_send(x, y, w, h, full, full) < 0) mtk_ok = 0;
 }
 static void kfb_px(int x, int y, uint8_t v)
 {
@@ -1891,7 +1927,10 @@ make -C "$SRC/netsurf" -j"$JOBS" \
 #    a kijelzőt, hogy megjelenjen, amit a NetSurf a framebufferbe írt.
 echo "==> FBInk (Kindle e-ink)"
 if [ ! -d "$ROOT/FBInk" ]; then
-  git clone --depth 1 --recursive https://github.com/NiLuJe/FBInk.git "$ROOT/FBInk" || true
+  FBINK_REF="${FBINK_REF:-c5235d1ba7d6b939924cca2508ec91f2e15eec03}"
+  { git clone https://github.com/NiLuJe/FBInk.git "$ROOT/FBInk" && \
+    git -C "$ROOT/FBInk" checkout -q "$FBINK_REF" && \
+    git -C "$ROOT/FBInk" submodule update --init --recursive; } || rm -rf "$ROOT/FBInk"
 fi
 if [ -d "$ROOT/FBInk" ]; then
   ( cd "$ROOT/FBInk" && \
@@ -1908,7 +1947,9 @@ fi
 #    nélkül: beépített miniz + xmlwriter). Best-effort: ha nem épül, a többi attól kész.
 echo "==> libmobi (mobitool, azw3->epub)"
 if [ ! -d "$ROOT/libmobi" ]; then
-  git clone --depth 1 https://github.com/bfabiszewski/libmobi "$ROOT/libmobi" || true
+  LIBMOBI_REF="${LIBMOBI_REF:-906274205c11944b628da1c553b255acb1af7c55}"
+  { git clone https://github.com/bfabiszewski/libmobi "$ROOT/libmobi" && \
+    git -C "$ROOT/libmobi" checkout -q "$LIBMOBI_REF"; } || rm -rf "$ROOT/libmobi"
 fi
 if [ -d "$ROOT/libmobi" ]; then
   # a teljes libmobi-build kimenetét a naplóba mentjük (az artifactba is bekerül)

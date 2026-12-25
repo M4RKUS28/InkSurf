@@ -540,7 +540,7 @@ function NS:run(url)
         -- Kindle rendszer-statuszsáv (óra/akku chrome) elrejtése böngészés idejére
         pillowStopBlock(),
         has_fbink and (q(fbink) .. " -f -k >/dev/null 2>&1\n") or "",
-        q(bin), verbose and " -v" or "", " -f kindle -w 1272 -h 1696 ", q(url or "about:welcome"),
+        q(bin), verbose and " -v" or "", " -f kindle -w ", tostring(Device.screen:getWidth()), " -h ", tostring(Device.screen:getHeight()), " ", q(url or "about:welcome"),
         verbose and (" >> " .. q(log) .. " 2>&1 &\n") or " >/dev/null 2>&1 &\n",
         "NSPID=$!\n",
         monitorTail{ log = log, dl_list = dl_list, timeout = timeout, verbose = verbose,
