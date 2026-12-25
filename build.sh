@@ -397,7 +397,10 @@ static const unsigned short kfb_font[95][28] = {
 
 #define KFB_TBAR_H 72          /* a saját eszköztár magassága (fizikai) */
 #define KFB_GUTTER 14          /* bal margó a tartalomnak (zoomnál is marad) */
-#define KFB_RGUT   64          /* jobb oldali oszlop: ▲ PageUp (fent) / ▼ PageDown (lent) */
+#define KFB_RGUT   0           /* right page-up/down column: disabled (0 = off) */
+#define KFB_SB_W   5           /* overlay scroll indicator: thumb width (px) */
+#define KFB_SB_PAD 3           /* gap between thumb and the screen edge */
+#define KFB_SB_HIDE_MS 1500    /* hide the indicator this long after the last scroll */
 
 static int kfb_scrw = 0, kfb_scrh = 0;   /* FIZIKAI kijelzőméret (sáv+gutter együtt) */
 
@@ -408,6 +411,10 @@ volatile sig_atomic_t g_nav_request = 0;           /* 1=vissza 2=előre 3=újrat
 /* oldalon belüli beviteli mezők -> KOReader billentyűzet (a NetSurf saját OSK ki van kapcsolva) */
 volatile sig_atomic_t g_field_click_pending = 0;   /* a user épp mezőbe koppintott (a fő ciklus csökkenti) */
 volatile sig_atomic_t g_field_input_request = 0;   /* mező fókuszba került -> KOReader billentyűzet kell */
+/* scroll state + loading flag published by gui.c (overlay scroll indicator) */
+volatile sig_atomic_t g_kfb_loading = 0;
+volatile sig_atomic_t g_kfb_sb_touch = 0;
+int g_kfb_sb_pos = 0, g_kfb_sb_view = 0, g_kfb_sb_total = 0;
 volatile sig_atomic_t g_inject_request = 0;        /* folytatás után a beírt szöveget injektálni kell a mezőbe */
 
 /* gomb-azonosítók */
@@ -742,6 +749,7 @@ static void draw_toolbar(nsfb_t *nsfb, int do_update)
     kfb_line(xclose - 13, cy - 13, xclose + 13, cy + 13, 0x00, 3);  /* ✕ bezár */
     kfb_line(xclose + 13, cy - 13, xclose - 13, cy + 13, 0x00, 3);
     kfb_text(urlx0, (KFB_TBAR_H - KFB_FONT_CH) / 2, g_toolbar_url, urlx1);
+    if (g_kfb_loading) kfb_fill(urlx0, KFB_TBAR_H - 9, urlx1 - urlx0, 4, 0x00);  /* page is loading */
     if (do_update) kfb_mtk_update(0, 0, kfb_scrw, KFB_TBAR_H, 0);
 }
 
@@ -799,6 +807,65 @@ static void full_reblit(nsfb_t *nsfb)
     draw_toolbar(nsfb, 0);                       /* a sávot is újrarajzoljuk */
     draw_sidebar(nsfb, 0);                       /* a jobb oldali lapozó-oszlop */
     kfb_mtk_update(0, 0, kfb_scrw, kfb_scrh, 1); /* egyetlen teljes, tiszta frissítés */
+    sb_visible = 0;
+}
+
+/* ---- thin overlay scroll indicator: only on the physical framebuffer, shown while
+ * scrolling and removed again KFB_SB_HIDE_MS after the last scroll step ---- */
+static int sb_visible = 0;
+static struct timespec sb_last;
+static void sb_restore(nsfb_t *nsfb)
+{
+    nsfb_bbox_t b;
+    b.x0 = nsfb->width - (KFB_SB_W + KFB_SB_PAD); b.x1 = nsfb->width;
+    b.y0 = 0; b.y1 = nsfb->height;
+    kindle_update(nsfb, &b);            /* content pixels back + e-ink refresh of the strip */
+}
+static void sb_show(nsfb_t *nsfb)
+{
+    int track = nsfb->height - 8, th, ty, x, i;
+    int range = g_kfb_sb_total - g_kfb_sb_view;
+    if (kfb_mem == NULL || g_kfb_sb_view <= 0 || range <= 0) {
+        if (sb_visible) { sb_visible = 0; sb_restore(nsfb); }
+        return;
+    }
+    th = (int)((long long)track * g_kfb_sb_view / g_kfb_sb_total);
+    if (th < 48) th = 48;
+    if (th > track) th = track;
+    ty = (int)((long long)(track - th) * g_kfb_sb_pos / range);
+    if (ty < 0) ty = 0;
+    if (ty > track - th) ty = track - th;
+    ty += KFB_TBAR_H + 4;
+    x = KFB_GUTTER + nsfb->width - KFB_SB_W - KFB_SB_PAD;
+    if (sb_visible) {                   /* wipe the old thumb (memory only) */
+        int ox = nsfb->width - (KFB_SB_W + KFB_SB_PAD), yy, xx;
+        for (yy = 0; yy < nsfb->height; yy++) {
+            const uint32_t *src = (const uint32_t *)(nsfb->ptr + (size_t)yy * nsfb->linelen);
+            for (xx = ox; xx < nsfb->width; xx++) {
+                uint32_t p = src[xx];
+                kfb_px(xx + KFB_GUTTER, yy + KFB_TBAR_H,
+                       (uint8_t)(((p & 0xFF) * 77 + ((p >> 8) & 0xFF) * 151 + ((p >> 16) & 0xFF) * 28) >> 8));
+            }
+        }
+    }
+    kfb_fill(x, ty + 2, KFB_SB_W, th - 4, 0x30);
+    for (i = 0; i < 2; i++) {           /* rounded ends */
+        kfb_fill(x + (2 - i), ty + i, KFB_SB_W - 2 * (2 - i), 1, 0x30);
+        kfb_fill(x + (2 - i), ty + th - 1 - i, KFB_SB_W - 2 * (2 - i), 1, 0x30);
+    }
+    kfb_mtk_update(x, KFB_TBAR_H, KFB_SB_W + KFB_SB_PAD, nsfb->height, 0);
+    sb_visible = 1;
+    clock_gettime(CLOCK_MONOTONIC, &sb_last);
+}
+static void sb_tick(nsfb_t *nsfb)
+{
+    if (g_kfb_sb_touch) { g_kfb_sb_touch = 0; sb_show(nsfb); return; }
+    if (sb_visible) {
+        struct timespec now; long ms;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ms = (now.tv_sec - sb_last.tv_sec) * 1000L + (now.tv_nsec - sb_last.tv_nsec) / 1000000L;
+        if (ms >= KFB_SB_HIDE_MS) { sb_visible = 0; sb_restore(nsfb); }
+    }
 }
 
 static void minimize_self(nsfb_t *nsfb, int reason)
@@ -1111,6 +1178,8 @@ static bool kindle_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 
     /* a jobb oldali lapozó-oszlopot egyszer kirajzoljuk (a tartalom sosem írja felül) */
     { static int sb_once = 0; if (!sb_once) { sb_once = 1; draw_sidebar(nsfb, 1); } }
+
+    sb_tick(nsfb);   /* overlay scroll indicator: show while scrolling, hide afterwards */
 
     /* oldalon belüli mező fókuszba került -> KOReader billentyűzet overlay (a böngésző
      *  a háttérben marad, az ablak rárajzolódik), majd a beírt szöveget injektáljuk */
@@ -1873,6 +1942,47 @@ open(p, "w").write(s)
 sys.stderr.write("useragent.c: NETSURF_USER_AGENT env override beszurva\n")
 PYUA
 grep -q "NETSURF_USER_AGENT" "$SRC/netsurf/utils/useragent.c" && echo "   UA env-override OK" || { echo "HIBA: UA patch nem sikerult"; exit 1; }
+
+# 2p2) No fbtk scrollbars / status bar: the page gets the full window. The scroll position
+#      is published to the kindle surface, which draws a thin auto-hiding overlay indicator;
+#      page loading is shown as a line under the URL in our own toolbar.
+python3 - "$SRC/netsurf/frontends/framebuffer/gui.c" <<'PYSB'
+import sys
+p = sys.argv[1]; s = open(p).read()
+def rep(old, new):
+    global s
+    if s.count(old) != 1:
+        sys.stderr.write("SB-PATCH ERROR: anchor not found exactly once: %r\n" % old[:60]); sys.exit(2)
+    s = s.replace(old, new)
+rep("static bool fb_complete = false;\n",
+    "static bool fb_complete = false;\n"
+    "#include <signal.h>\n"
+    "extern volatile sig_atomic_t g_kfb_loading;\n"
+    "extern volatile sig_atomic_t g_kfb_sb_touch;\n"
+    "extern int g_kfb_sb_pos, g_kfb_sb_view, g_kfb_sb_total;\n"
+    "extern volatile sig_atomic_t g_toolbar_url_dirty;\n")
+rep("\tif (bwidget->pan_required) {\n\t\tfb_pan(widget, bwidget, gw->bw);\n\t}\n",
+    "\tif (bwidget->pan_required) {\n\t\tfb_pan(widget, bwidget, gw->bw);\n\t}\n"
+    "\t{ int _w = 0, _h = 0;\n"
+    "\t  browser_window_get_extents(gw->bw, true, &_w, &_h);\n"
+    "\t  g_kfb_sb_view = fbtk_get_height(widget); g_kfb_sb_total = _h;\n"
+    "\t  if (bwidget->scrolly != g_kfb_sb_pos) { g_kfb_sb_pos = bwidget->scrolly; g_kfb_sb_touch = 1; }\n"
+    "\t}\n")
+rep("\tcreate_browser_widget(gw, toolbar_height, nsoption_int(fb_furniture_size));\n",
+    "\tfbtk_set_mapping(gw->status, false);\n"
+    "\tfbtk_set_mapping(gw->hscroll, false);\n"
+    "\tfbtk_set_mapping(gw->vscroll, false);\n"
+    "\tfbtk_set_mapping(gw->bottom_right, false);\n"
+    "\tcreate_browser_widget(gw, toolbar_height, 0);\n")
+rep("\t\t\twidth - furniture_width,\n\t\t\theight - furniture_width - toolbar_height);\n",
+    "\t\t\twidth,\n\t\t\theight - toolbar_height);\n")
+rep("\tg->throbber_index = 0;\n",
+    "\tg->throbber_index = 0;\n\tg_kfb_loading = 1; g_toolbar_url_dirty = 1;\n")
+rep("\tgw->throbber_index = -1;\n",
+    "\tgw->throbber_index = -1;\n\tg_kfb_loading = 0; g_toolbar_url_dirty = 1;\n")
+open(p, "w").write(s)
+print("   scrollbar/status patch OK")
+PYSB
 
 # 2q) Lapozás átfedéssel: a PageUp/PageDown mindig a nézetmagasságnyit görgessen egy
 #     fix átfedéssel (ne maradjon le sor), egységesen minden tartalomra.

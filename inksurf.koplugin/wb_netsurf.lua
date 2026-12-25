@@ -226,7 +226,7 @@ local function hostsBlock(nsdir, data, enabled)
         .. "HBAK=" .. q(data .. "/netsurf_hosts.bak") .. "\n"
         .. "[ -f \"$HBAK\" ] && cp \"$HBAK\" \"$HB\" 2>/dev/null && rm -f \"$HBAK\"\n"
         .. "AD=" .. q(nsdir .. "/ad_hosts.txt") .. "\n"
-        .. "if [ -f \"$AD\" ] && [ -w \"$HB\" ]; then "
+        .. "if [ -f \"$AD\" ] && touch -c \"$HB\" 2>/dev/null; then "  -- root fs may be read-only
         .. "cp \"$HB\" \"$HBAK\" && cat \"$AD\" >> \"$HB\" && "
         .. "trap 'cp \"$HBAK\" \"$HB\" 2>/dev/null; rm -f \"$HBAK\"' EXIT INT TERM; fi\n"
 end

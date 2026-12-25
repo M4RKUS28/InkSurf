@@ -47,6 +47,7 @@ local Readability = loadModule("inksurf_readability", "wb_readability.lua")
 local Torrent = loadModule("inksurf_torrent", "wb_torrent.lua")
 local VPN = loadModule("inksurf_vpn", "wb_vpn.lua")
 local NetSurf = loadModule("inksurf_netsurf", "wb_netsurf.lua")
+local EduVPN = loadModule("inksurf_eduvpn", "wb_eduvpn.lua")
 local I18N = loadModule("inksurf_i18n", "wb_i18n.lua")
 local function S(s) return I18N.tr(s) end
 
@@ -669,6 +670,12 @@ function WebBrowser:addToMainMenu(menu_items)
             {
                 text_func = function() return "VPN  (" .. (VPN:isUp() and "BE" or "KI") .. ")" end,
                 sub_item_table = VPN:menuItems(),
+                separator = true,
+            },
+            {
+                text_func = function() return "eduVPN / WireGuard  (" .. (EduVPN:isUp() and "on" or "off") .. ")" end,
+                enabled_func = function() return EduVPN:available() end,
+                sub_item_table_func = function() return EduVPN:menuItems(function(u) NetSurf:run(u) end) end,
                 separator = true,
             },
             {
