@@ -605,6 +605,7 @@ static int kindle_set_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_fo
 }
 
 /* a megrajzolt (32bpp) terület szürkévé alakítása és kiírása a 8bpp framebufferbe */
+static void kfb_fill(int x, int y, int w, int h, uint8_t v);
 static int kindle_update(nsfb_t *nsfb, nsfb_bbox_t *box)
 {
     int x, y, x0, y0, x1, y1;
