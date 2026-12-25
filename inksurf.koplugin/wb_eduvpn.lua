@@ -53,19 +53,31 @@ function E:login(open_url)
         info("eduVPN: server not reachable.\n" .. url)
         return
     end
+    local first_login = not self:loggedIn()
     os.execute("sh " .. EDUVPN .. " login-wait 900 >/dev/null 2>&1 &")
-    open_url(url)   -- blocks until the browser is closed or minimised
-    local st = sh("sh " .. EDUVPN .. " login-status")
-    if st == "ok" then
-        os.execute("touch " .. VPN_DIR .. "/autostart; (sh " .. VPN_DIR .. "/wg-down.sh; sh " .. VPN_DIR .. "/wg-up.sh) >/dev/null 2>&1 &")
-        info("eduVPN login OK.\nThe WireGuard configuration was fetched, the tunnel is starting.")
-    elseif st == "ok-noconfig" then
-        info("eduVPN login OK, but no WireGuard configuration could be fetched.\nSee " .. VPN_DIR .. "/eduvpn/eduvpn.log")
-    elseif st == "waiting" then
-        info("eduVPN login not finished yet.\nResume the browser to continue (waits up to 15 minutes).")
-    else
-        info("eduVPN login failed (" .. st .. ").")
+    -- The browser minimises itself for keyboard input, so the login usually finishes after
+    -- one or more resumes: keep polling (KOReader is blocked while the browser is in front).
+    local told_waiting = false
+    local function check()
+        local st = sh("sh " .. EDUVPN .. " login-status")
+        if st == "waiting" then
+            if not told_waiting then
+                told_waiting = true
+                info("eduVPN login not finished yet.\nResume the browser to continue (waits up to 15 minutes).", 4)
+            end
+            UIManager:scheduleIn(5, check)
+        elseif st == "ok" then
+            if first_login then os.execute("touch " .. VPN_DIR .. "/autostart") end
+            os.execute("(sh " .. VPN_DIR .. "/wg-down.sh; sh " .. VPN_DIR .. "/wg-up.sh) >/dev/null 2>&1 &")
+            info("eduVPN login OK.\nThe WireGuard configuration was fetched, the tunnel is starting.")
+        elseif st == "ok-noconfig" then
+            info("eduVPN login OK, but no WireGuard configuration could be fetched.\nSee " .. VPN_DIR .. "/eduvpn/eduvpn.log")
+        else
+            info("eduVPN login failed (" .. st .. ").")
+        end
     end
+    open_url(url)   -- blocks until the browser is closed or minimised
+    check()
 end
 
 function E:menuItems(open_url)

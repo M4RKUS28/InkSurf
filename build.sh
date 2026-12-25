@@ -415,6 +415,7 @@ volatile sig_atomic_t g_field_input_request = 0;   /* mező fókuszba került ->
 volatile sig_atomic_t g_kfb_loading = 0;
 volatile sig_atomic_t g_kfb_sb_touch = 0;
 int g_kfb_sb_pos = 0, g_kfb_sb_view = 0, g_kfb_sb_total = 0;
+static int sb_visible = 0;                          /* overlay scroll indicator is on screen */
 volatile sig_atomic_t g_inject_request = 0;        /* folytatás után a beírt szöveget injektálni kell a mezőbe */
 
 /* gomb-azonosítók */
@@ -812,7 +813,6 @@ static void full_reblit(nsfb_t *nsfb)
 
 /* ---- thin overlay scroll indicator: only on the physical framebuffer, shown while
  * scrolling and removed again KFB_SB_HIDE_MS after the last scroll step ---- */
-static int sb_visible = 0;
 static struct timespec sb_last;
 static void sb_restore(nsfb_t *nsfb)
 {
@@ -1976,10 +1976,10 @@ rep("\tcreate_browser_widget(gw, toolbar_height, nsoption_int(fb_furniture_size)
     "\tcreate_browser_widget(gw, toolbar_height, 0);\n")
 rep("\t\t\twidth - furniture_width,\n\t\t\theight - furniture_width - toolbar_height);\n",
     "\t\t\twidth,\n\t\t\theight - toolbar_height);\n")
-rep("\tg->throbber_index = 0;\n",
-    "\tg->throbber_index = 0;\n\tg_kfb_loading = 1; g_toolbar_url_dirty = 1;\n")
-rep("\tgw->throbber_index = -1;\n",
-    "\tgw->throbber_index = -1;\n\tg_kfb_loading = 0; g_toolbar_url_dirty = 1;\n")
+rep("gui_window_start_throbber(struct gui_window *g)\n{\n\tg->throbber_index = 0;\n",
+    "gui_window_start_throbber(struct gui_window *g)\n{\n\tg->throbber_index = 0;\n\tg_kfb_loading = 1; g_toolbar_url_dirty = 1;\n")
+rep("gui_window_stop_throbber(struct gui_window *gw)\n{\n\tgw->throbber_index = -1;\n",
+    "gui_window_stop_throbber(struct gui_window *gw)\n{\n\tgw->throbber_index = -1;\n\tg_kfb_loading = 0; g_toolbar_url_dirty = 1;\n")
 open(p, "w").write(s)
 print("   scrollbar/status patch OK")
 PYSB
