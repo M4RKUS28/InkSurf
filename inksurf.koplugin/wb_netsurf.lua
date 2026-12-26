@@ -29,6 +29,10 @@ if not I18N then
     I18N = dofile(_i18n_pdir .. "/wb_i18n.lua")
     package.loaded["inksurf_i18n"] = I18N
 end
+-- pillow is not running when KOReader was started with --framework_stop; every lipc call to it
+-- then blocks for its 20 s timeout, so only talk to pillow when it is registered on lipc
+local PILLOW_UP = "lipc-probe -l 2>/dev/null | grep -q com.lab126.pillow"
+
 local function S(s) return I18N.tr(s) end
 
 
@@ -196,10 +200,12 @@ local function monitorTail(opts)
     s[#s+1] = "if [ \"$MINI\" = \"1\" ]; then echo minimized > " .. q(statefile)
         .. "; else rm -f " .. q(pidfile) .. " " .. q(statefile) .. "; fi\n"
     -- a Kindle rendszer-statuszsáv visszaengedése (a KOReader a saját UI-ján úgyis átrajzol)
+    s[#s+1] = "if " .. PILLOW_UP .. "; then\n"
     s[#s+1] = "lipc-set-prop com.lab126.pillow disableEnablePillow enable >/dev/null 2>&1\n"
     s[#s+1] = "lipc-set-prop com.lab126.pillow interactive 1 >/dev/null 2>&1\n"
     s[#s+1] = "lipc-set-prop com.lab126.pillow hideAll 0 >/dev/null 2>&1\n"
     s[#s+1] = "start statusbar >/dev/null 2>&1\n"
+    s[#s+1] = "fi\n"
     if opts.verbose then s[#s+1] = "echo \"felugyelo vege (MINI=$MINI) $(date)\" >> " .. q(log) .. "\n" end
     return table.concat(s)
 end
@@ -212,17 +218,21 @@ end
 -- A firmware-ed ezekre reagált OK-val: disableEnablePillow disable és stop statusbar.
 local function pillowStopBlock()
     return table.concat({
+        "if " .. PILLOW_UP .. "; then\n",
         "lipc-set-prop com.lab126.pillow disableEnablePillow disable >/dev/null 2>&1\n",
         "stop statusbar >/dev/null 2>&1\n",
+        "fi\n",
     })
 end
 
 local function pillowStartCmd()
     return table.concat({
+        "if " .. PILLOW_UP .. "; then\n",
         "lipc-set-prop com.lab126.pillow disableEnablePillow enable >/dev/null 2>&1\n",
         "lipc-set-prop com.lab126.pillow interactive 1 >/dev/null 2>&1\n",
         "lipc-set-prop com.lab126.pillow hideAll 0 >/dev/null 2>&1\n",
         "start statusbar >/dev/null 2>&1\n",
+        "fi\n",
     })
 end
 
