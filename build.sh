@@ -1967,8 +1967,10 @@ h3 = ("\t{ const char *_u = nsurl_access(url);\n"
       "\t  strncpy(g_toolbar_url, _u ? _u : \"\", sizeof(g_toolbar_url) - 1);\n"
       "\t  g_toolbar_url[sizeof(g_toolbar_url) - 1] = 0; g_toolbar_url_dirty = 1;\n"
       "\t  { const char *_hf = getenv(\"NETSURF_HISTORY_FILE\");\n"
-      "\t    if (_hf != NULL && _hf[0] != 0 && _u != NULL && _u[0] != 0 && strncmp(_u, \"about:\", 6) != 0) {\n"
-      "\t      FILE *_h = fopen(_hf, \"a\"); if (_h != NULL) { fputs(_u, _h); fputc('\\n', _h); fclose(_h); } } } }\n"
+      "\t    static char _last[1024];\n"
+      "\t    if (_hf != NULL && _hf[0] != 0 && _u != NULL && _u[0] != 0 && strncmp(_u, \"about:\", 6) != 0 && strncmp(_u, _last, sizeof(_last) - 1) != 0) {\n"
+      "\t      FILE *_h = fopen(_hf, \"a\"); if (_h != NULL) { fputs(_u, _h); fputc('\\n', _h); fclose(_h); }\n"
+      "\t      strncpy(_last, _u, sizeof(_last) - 1); _last[sizeof(_last) - 1] = 0; } } }\n"
       "\tif (g->url != NULL) fbtk_set_text(g->url, nsurl_access(url));\n")
 s = s.replace(a3, h3, 1)
 
@@ -1977,6 +1979,29 @@ sys.stderr.write("Sajat eszkoztar patch beszurva a gui.c-be\n")
 PYTB
 grep -q "g_nav_request" "$SRC/netsurf/frontends/framebuffer/gui.c" \
   && echo "   saját eszköztár (gui.c) patch OK" || { echo "HIBA: saját eszköztár patch nem sikerült"; exit 1; }
+
+# 2o) Low-memory device: a page that refreshes itself (meta refresh to its own URL) must not
+#     add a history entry per reload, and history entries get no rendered thumbnail
+#     (the framebuffer front end never shows them; rendering one redraws the whole page).
+python3 - "$SRC/netsurf/desktop/browser_window.c" "$SRC/netsurf/desktop/browser_history.c" <<'PYHIST'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = ("\tif ((url == NULL) || (nsurl_compare(url, refresh, NSURL_COMPLETE))) {\n"
+       "\t\tflags |= BW_NAVIGATE_HISTORY;\n")
+new = ("\tif ((url == NULL) || !(nsurl_compare(url, refresh, NSURL_COMPLETE))) {\n"
+       "\t\tflags |= BW_NAVIGATE_HISTORY;\n")
+if old not in s:
+    sys.stderr.write("HIST-PATCH: refresh anchor not found\n"); sys.exit(2)
+open(p, "w").write(s.replace(old, new, 1))
+p = sys.argv[2]; s = open(p).read()
+old = ("\tentry->page.bitmap = guit->bitmap->create(\n"
+       "\t\t\tLOCAL_HISTORY_WIDTH, LOCAL_HISTORY_HEIGHT,\n"
+       "\t\t\tBITMAP_CLEAR | BITMAP_OPAQUE);\n")
+if old not in s:
+    sys.stderr.write("HIST-PATCH: thumbnail anchor not found\n"); sys.exit(2)
+open(p, "w").write(s.replace(old, "\tentry->page.bitmap = NULL;\n", 1))
+PYHIST
+echo "   history patch OK"
 
 # 2p) User-Agent felülírása környezeti változóból (NETSURF_USER_AGENT), hogy a plugin
 #     beállításból váltható legyen (pl. Firefox/Chrome UA a jobb oldalkompatibilitásért).
