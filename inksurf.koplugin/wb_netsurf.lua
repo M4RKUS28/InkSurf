@@ -175,17 +175,24 @@ local function monitorTail(opts)
         s[#s+1] = "FBPID=\nDLPID=\n"
     end
     -- őrkutya: a megadott idő után kilövi, ha befagyna (nem megállítva, hanem R/S állapotban)
-    s[#s+1] = "( sleep " .. tostring(timeout) .. "; kill $NSPID 2>/dev/null; sleep 2; kill -9 $NSPID 2>/dev/null ) &\n"
-    s[#s+1] = "WDPID=$!\n"
+    if tonumber(timeout) and tonumber(timeout) > 0 then
+        s[#s+1] = "( sleep " .. tostring(timeout) .. "; kill $NSPID 2>/dev/null; sleep 2; kill -9 $NSPID 2>/dev/null ) &\n"
+        s[#s+1] = "WDPID=$!\n"
+    else
+        s[#s+1] = "WDPID=\n"   -- netsurf_timeout = 0: the browser may stay open indefinitely
+    end
     -- fő felügyelő hurok: megállás (T) -> minimalizálva; eltűnés -> bezárva
     s[#s+1] = "MINI=0\n"
+    -- no standby while the browser is on screen (it would drop Wi-Fi and the page)
+    s[#s+1] = "lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1\n"
     s[#s+1] = "while kill -0 $NSPID 2>/dev/null; do "
         .. "S=$(sed -e 's/.*) //' /proc/$NSPID/stat 2>/dev/null | cut -d' ' -f1); "
         .. "case \"$S\" in T|t) MINI=1; break;; esac; "
         .. "sleep 0.3 2>/dev/null || sleep 1; done\n"
     s[#s+1] = "[ -n \"$FBPID\" ] && kill $FBPID 2>/dev/null\n"
     s[#s+1] = "[ -n \"$DLPID\" ] && kill $DLPID 2>/dev/null\n"
-    s[#s+1] = "kill $WDPID 2>/dev/null\n"
+    s[#s+1] = "[ -n \"$WDPID\" ] && kill $WDPID 2>/dev/null\n"
+    s[#s+1] = "lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1\n"
     s[#s+1] = "if [ \"$MINI\" = \"1\" ]; then echo minimized > " .. q(statefile)
         .. "; else rm -f " .. q(pidfile) .. " " .. q(statefile) .. "; fi\n"
     -- a Kindle rendszer-statuszsáv visszaengedése (a KOReader a saját UI-ján úgyis átrajzol)
@@ -561,7 +568,7 @@ function NS:run(url)
     local dl_dir = (self.download_dir_fn and self.download_dir_fn()) or (data .. "/Downloads")
     local dl_list = data .. "/netsurf_downloads.list"
     os.remove(dl_list)
-    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 1800
+    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 0
     -- Hibakereső napló: alapból KI. Bekapcsolható a beállításban (netsurf_verbose=true),
     -- ekkor keletkezik netsurf.log és netsurf_field.log a részletes nyomkövetéshez.
     local verbose = self.settings and self.settings:readSetting("netsurf_verbose") == true or false
@@ -622,7 +629,7 @@ function NS:resume()
     local resume_sh = data .. "/netsurf_resume.sh"
     local dl_list = data .. "/netsurf_downloads.list"
     local hosts_adblock = not (self.settings and self.settings:readSetting("netsurf_hosts_adblock") == false)
-    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 1800
+    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 0
     local verbose = self.settings and self.settings:readSetting("netsurf_verbose") == true or false
     local fbink = nsdir .. "/fbink"
     local has_fbink = lfs.attributes(fbink, "mode") == "file"
