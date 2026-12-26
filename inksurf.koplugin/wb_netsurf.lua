@@ -231,6 +231,45 @@ local function hostsBlock(nsdir, data, enabled)
         .. "trap 'cp \"$HBAK\" \"$HB\" 2>/dev/null; rm -f \"$HBAK\"' EXIT INT TERM; fi\n"
 end
 
+-- Lifts (on=false) or restores (on=true) KOReader's exclusive grab on every
+-- /dev/input device this process still has open. Returns the fds it touched.
+function NS:_inputGrab(on, fds)
+    local done = {}
+    pcall(function()
+        local ffi = require("ffi")
+        pcall(ffi.cdef, [[
+            long readlink(const char *, char *, size_t);
+            int ioctl(int, unsigned long, ...);
+            struct inksurf_pollfd { int fd; short events; short revents; };
+            int poll(struct inksurf_pollfd *, unsigned long, int);
+            long read(int, void *, size_t);
+        ]])
+        local EVIOCGRAB = 0x40044590
+        if not on then
+            local buf = ffi.new("char[256]")
+            for fd = 3, 255 do
+                local n = ffi.C.readlink("/proc/self/fd/" .. fd, buf, 255)
+                if n > 0 and ffi.string(buf, n):sub(1, 16) == "/dev/input/event" then
+                    ffi.C.ioctl(fd, EVIOCGRAB, ffi.new("int", 0))
+                    done[#done + 1] = fd
+                end
+            end
+        else
+            local pfd = ffi.new("struct inksurf_pollfd[1]")
+            local junk = ffi.new("char[1024]")
+            for _, fd in ipairs(fds or {}) do
+                -- drop what was typed into the browser, so KOReader does not replay it
+                for _ = 1, 4096 do
+                    pfd[0].fd = fd; pfd[0].events = 1; pfd[0].revents = 0
+                    if ffi.C.poll(pfd, 1, 0) <= 0 or ffi.C.read(fd, junk, 1024) <= 0 then break end
+                end
+                ffi.C.ioctl(fd, EVIOCGRAB, ffi.new("int", 1))
+            end
+        end
+    end)
+    return done
+end
+
 -- a szkript futtatása: a KOReader input elengedése, blokkoló futtatás, majd
 -- az input visszavétele, újrarajzolás, letöltések feldolgozása, állapot kiolvasása.
 function NS:_execute(launch, dl_list)
@@ -266,7 +305,13 @@ function NS:_execute(launch, dl_list)
         end
     end)
 
+    -- KOReader may still hold (and grab) a touch/key device the close above did
+    -- not release; NetSurf then gets no input at all. Lift the grab while it runs.
+    local grabbed = self:_inputGrab(false)
+
     local ok = os.execute("sh " .. q(launch))
+
+    self:_inputGrab(true, grabbed)
 
     pcall(function()
         local input = Device and Device.input
