@@ -237,13 +237,15 @@ function NS:_inputGrab(on, fds)
     local done = {}
     pcall(function()
         local ffi = require("ffi")
-        pcall(ffi.cdef, [[
-            long readlink(const char *, char *, size_t);
-            int ioctl(int, unsigned long, ...);
-            struct inksurf_pollfd { int fd; short events; short revents; };
-            int poll(struct inksurf_pollfd *, unsigned long, int);
-            long read(int, void *, size_t);
-        ]])
+        -- one by one: KOReader has declared some of these already, and a
+        -- redeclaration aborts the rest of a combined cdef
+        for _, decl in ipairs({
+            "long readlink(const char *, char *, size_t);",
+            "int ioctl(int, unsigned long, ...);",
+            "struct pollfd { int fd; short events; short revents; };",
+            "int poll(struct pollfd *, unsigned long, int);",
+            "long read(int, void *, size_t);",
+        }) do pcall(ffi.cdef, decl) end
         local EVIOCGRAB = 0x40044590
         if not on then
             local buf = ffi.new("char[256]")
@@ -255,7 +257,7 @@ function NS:_inputGrab(on, fds)
                 end
             end
         else
-            local pfd = ffi.new("struct inksurf_pollfd[1]")
+            local pfd = ffi.new("struct pollfd[1]")
             local junk = ffi.new("char[1024]")
             for _, fd in ipairs(fds or {}) do
                 -- drop what was typed into the browser, so KOReader does not replay it
