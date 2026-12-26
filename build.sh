@@ -1968,9 +1968,15 @@ h3 = ("\t{ const char *_u = nsurl_access(url);\n"
       "\t  g_toolbar_url[sizeof(g_toolbar_url) - 1] = 0; g_toolbar_url_dirty = 1;\n"
       "\t  { const char *_hf = getenv(\"NETSURF_HISTORY_FILE\");\n"
       "\t    static char _last[1024];\n"
-      "\t    if (_hf != NULL && _hf[0] != 0 && _u != NULL && _u[0] != 0 && strncmp(_u, \"about:\", 6) != 0 && strncmp(_u, _last, sizeof(_last) - 1) != 0) {\n"
-      "\t      FILE *_h = fopen(_hf, \"a\"); if (_h != NULL) { fputs(_u, _h); fputc('\\n', _h); fclose(_h); }\n"
-      "\t      strncpy(_last, _u, sizeof(_last) - 1); _last[sizeof(_last) - 1] = 0; } } }\n"
+      "\t    if (_hf != NULL && _hf[0] != 0 && _u != NULL && _u[0] != 0 && strncmp(_u, \"about:\", 6) != 0) {\n"
+      "\t      FILE *_h = fopen(_hf, \"a\");\n"
+      "\t      if (_h != NULL) {\n"
+      "\t        size_t _l = strlen(_u);\n"
+      "\t        fseek(_h, 0, SEEK_END);\n"
+      "\t        /* a page reloading itself is written once; an emptied file starts again */\n"
+      "\t        if (ftell(_h) <= 0 || _l >= sizeof(_last) || strcmp(_u, _last) != 0) { fputs(_u, _h); fputc('\\n', _h); }\n"
+      "\t        fclose(_h);\n"
+      "\t        if (_l < sizeof(_last)) memcpy(_last, _u, _l + 1); else _last[0] = 0; } } } }\n"
       "\tif (g->url != NULL) fbtk_set_text(g->url, nsurl_access(url));\n")
 s = s.replace(a3, h3, 1)
 
@@ -1988,7 +1994,7 @@ import sys
 p = sys.argv[1]; s = open(p).read()
 old = ("\tif ((url == NULL) || (nsurl_compare(url, refresh, NSURL_COMPLETE))) {\n"
        "\t\tflags |= BW_NAVIGATE_HISTORY;\n")
-new = ("\tif ((url == NULL) || !(nsurl_compare(url, refresh, NSURL_COMPLETE))) {\n"
+new = ("\tif (url == NULL) {\n"
        "\t\tflags |= BW_NAVIGATE_HISTORY;\n")
 if old not in s:
     sys.stderr.write("HIST-PATCH: refresh anchor not found\n"); sys.exit(2)
