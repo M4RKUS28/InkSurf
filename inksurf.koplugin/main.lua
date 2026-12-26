@@ -47,6 +47,7 @@ local Readability = loadModule("inksurf_readability", "wb_readability.lua")
 local Torrent = loadModule("inksurf_torrent", "wb_torrent.lua")
 local VPN = loadModule("inksurf_vpn", "wb_vpn.lua")
 local NetSurf = loadModule("inksurf_netsurf", "wb_netsurf.lua")
+local EduVPN = loadModule("inksurf_eduvpn", "wb_eduvpn.lua")
 local I18N = loadModule("inksurf_i18n", "wb_i18n.lua")
 local function S(s) return I18N.tr(s) end
 
@@ -672,6 +673,12 @@ function WebBrowser:addToMainMenu(menu_items)
                 separator = true,
             },
             {
+                text_func = function() return "eduVPN / WireGuard  (" .. (EduVPN:isUp() and "on" or "off") .. ")" end,
+                enabled_func = function() return EduVPN:available() end,
+                sub_item_table_func = function() return EduVPN:menuItems(function(u) NetSurf:run(u) end) end,
+                separator = true,
+            },
+            {
                 text = S("⚙ Beállítások"),
                 sub_item_table = {
                     {
@@ -738,6 +745,16 @@ function WebBrowser:addToMainMenu(menu_items)
                         keep_menu_open = true,
                         callback = function()
                             self.settings:saveSetting("netsurf_reader", not (self.settings:readSetting("netsurf_reader") == true))
+                            self.settings:flush()
+                        end,
+                    },
+                    {
+                        text = "NetSurf: fullscreen",
+                        help_text = "The page uses the whole screen. Swipe down from the top edge to show the toolbar; swipe down on the toolbar for the KOReader menu. Applies the next time the browser is started.",
+                        checked_func = function() return self.settings:readSetting("netsurf_fullscreen") == true end,
+                        keep_menu_open = true,
+                        callback = function()
+                            self.settings:saveSetting("netsurf_fullscreen", not (self.settings:readSetting("netsurf_fullscreen") == true))
                             self.settings:flush()
                         end,
                     },

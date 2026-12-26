@@ -175,17 +175,24 @@ local function monitorTail(opts)
         s[#s+1] = "FBPID=\nDLPID=\n"
     end
     -- őrkutya: a megadott idő után kilövi, ha befagyna (nem megállítva, hanem R/S állapotban)
-    s[#s+1] = "( sleep " .. tostring(timeout) .. "; kill $NSPID 2>/dev/null; sleep 2; kill -9 $NSPID 2>/dev/null ) &\n"
-    s[#s+1] = "WDPID=$!\n"
+    if tonumber(timeout) and tonumber(timeout) > 0 then
+        s[#s+1] = "( sleep " .. tostring(timeout) .. "; kill $NSPID 2>/dev/null; sleep 2; kill -9 $NSPID 2>/dev/null ) &\n"
+        s[#s+1] = "WDPID=$!\n"
+    else
+        s[#s+1] = "WDPID=\n"   -- netsurf_timeout = 0: the browser may stay open indefinitely
+    end
     -- fő felügyelő hurok: megállás (T) -> minimalizálva; eltűnés -> bezárva
     s[#s+1] = "MINI=0\n"
+    -- no standby while the browser is on screen (it would drop Wi-Fi and the page)
+    s[#s+1] = "lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1\n"
     s[#s+1] = "while kill -0 $NSPID 2>/dev/null; do "
         .. "S=$(sed -e 's/.*) //' /proc/$NSPID/stat 2>/dev/null | cut -d' ' -f1); "
         .. "case \"$S\" in T|t) MINI=1; break;; esac; "
         .. "sleep 0.3 2>/dev/null || sleep 1; done\n"
     s[#s+1] = "[ -n \"$FBPID\" ] && kill $FBPID 2>/dev/null\n"
     s[#s+1] = "[ -n \"$DLPID\" ] && kill $DLPID 2>/dev/null\n"
-    s[#s+1] = "kill $WDPID 2>/dev/null\n"
+    s[#s+1] = "[ -n \"$WDPID\" ] && kill $WDPID 2>/dev/null\n"
+    s[#s+1] = "lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1\n"
     s[#s+1] = "if [ \"$MINI\" = \"1\" ]; then echo minimized > " .. q(statefile)
         .. "; else rm -f " .. q(pidfile) .. " " .. q(statefile) .. "; fi\n"
     -- a Kindle rendszer-statuszsáv visszaengedése (a KOReader a saját UI-ján úgyis átrajzol)
@@ -226,9 +233,50 @@ local function hostsBlock(nsdir, data, enabled)
         .. "HBAK=" .. q(data .. "/netsurf_hosts.bak") .. "\n"
         .. "[ -f \"$HBAK\" ] && cp \"$HBAK\" \"$HB\" 2>/dev/null && rm -f \"$HBAK\"\n"
         .. "AD=" .. q(nsdir .. "/ad_hosts.txt") .. "\n"
-        .. "if [ -f \"$AD\" ] && [ -w \"$HB\" ]; then "
+        .. "if [ -f \"$AD\" ] && touch -c \"$HB\" 2>/dev/null; then "  -- root fs may be read-only
         .. "cp \"$HB\" \"$HBAK\" && cat \"$AD\" >> \"$HB\" && "
         .. "trap 'cp \"$HBAK\" \"$HB\" 2>/dev/null; rm -f \"$HBAK\"' EXIT INT TERM; fi\n"
+end
+
+-- Lifts (on=false) or restores (on=true) KOReader's exclusive grab on every
+-- /dev/input device this process still has open. Returns the fds it touched.
+function NS:_inputGrab(on, fds)
+    local done = {}
+    pcall(function()
+        local ffi = require("ffi")
+        -- one by one: KOReader has declared some of these already, and a
+        -- redeclaration aborts the rest of a combined cdef
+        for _, decl in ipairs({
+            "long readlink(const char *, char *, size_t);",
+            "int ioctl(int, unsigned long, ...);",
+            "struct pollfd { int fd; short events; short revents; };",
+            "int poll(struct pollfd *, unsigned long, int);",
+            "long read(int, void *, size_t);",
+        }) do pcall(ffi.cdef, decl) end
+        local EVIOCGRAB = 0x40044590
+        if not on then
+            local buf = ffi.new("char[256]")
+            for fd = 3, 255 do
+                local n = ffi.C.readlink("/proc/self/fd/" .. fd, buf, 255)
+                if n > 0 and ffi.string(buf, n):sub(1, 16) == "/dev/input/event" then
+                    ffi.C.ioctl(fd, EVIOCGRAB, ffi.new("int", 0))
+                    done[#done + 1] = fd
+                end
+            end
+        else
+            local pfd = ffi.new("struct pollfd[1]")
+            local junk = ffi.new("char[1024]")
+            for _, fd in ipairs(fds or {}) do
+                -- drop what was typed into the browser, so KOReader does not replay it
+                for _ = 1, 4096 do
+                    pfd[0].fd = fd; pfd[0].events = 1; pfd[0].revents = 0
+                    if ffi.C.poll(pfd, 1, 0) <= 0 or ffi.C.read(fd, junk, 1024) <= 0 then break end
+                end
+                ffi.C.ioctl(fd, EVIOCGRAB, ffi.new("int", 1))
+            end
+        end
+    end)
+    return done
 end
 
 -- a szkript futtatása: a KOReader input elengedése, blokkoló futtatás, majd
@@ -252,7 +300,11 @@ function NS:_execute(launch, dl_list)
         if input then
             if input.opened_devices then
                 for path, _ in pairs(input.opened_devices) do
-                    closed_paths[#closed_paths + 1] = path
+                    -- only real devices: re-opening "fake_events" forks a new event
+                    -- generator each time and the old one is never reaped
+                    if type(path) == "string" and path:sub(1, 11) == "/dev/input/" then
+                        closed_paths[#closed_paths + 1] = path
+                    end
                 end
             end
             if #closed_paths == 0 then closed_paths[1] = "/dev/input/event1" end
@@ -262,7 +314,13 @@ function NS:_execute(launch, dl_list)
         end
     end)
 
+    -- KOReader may still hold (and grab) a touch/key device the close above did
+    -- not release; NetSurf then gets no input at all. Lift the grab while it runs.
+    local grabbed = self:_inputGrab(false)
+
     local ok = os.execute("sh " .. q(launch))
+
+    self:_inputGrab(true, grabbed)
 
     pcall(function()
         local input = Device and Device.input
@@ -455,6 +513,8 @@ function NS:run(url)
             -- Unicode-ként visszainjektáljuk.
             ch:write("fb_osk:0\n")
             ch:write("block_advertisements:1\n")
+            -- 256 MB device: keep little of earlier pages in RAM
+            ch:write("memory_cache_size:2097152\n")
             local fdir = nsdir .. "/res/fonts/"
             if lfs.attributes(fdir .. "DejaVuSans.ttf", "mode") == "file" then
                 ch:write("fb_face_sans_serif:", fdir, "DejaVuSans.ttf\n")
@@ -508,7 +568,7 @@ function NS:run(url)
     local dl_dir = (self.download_dir_fn and self.download_dir_fn()) or (data .. "/Downloads")
     local dl_list = data .. "/netsurf_downloads.list"
     os.remove(dl_list)
-    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 1800
+    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 0
     -- Hibakereső napló: alapból KI. Bekapcsolható a beállításban (netsurf_verbose=true),
     -- ekkor keletkezik netsurf.log és netsurf_field.log a részletes nyomkövetéshez.
     local verbose = self.settings and self.settings:readSetting("netsurf_verbose") == true or false
@@ -530,10 +590,13 @@ function NS:run(url)
         "export FRAMEBUFFER=/dev/fb0\n",
         "export NETSURF_DOWNLOAD_DIR=", q(dl_dir), "\n",
         "export NETSURF_DL_LIST=", q(dl_list), "\n",
+        -- give freed memory back to the system instead of keeping the peak
+        "export MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TOP_PAD_=0\n",
         "export NETSURF_SIGNAL_FILE=", q(self:_signalfile()), "\n",
         "export NETSURF_HISTORY_FILE=", q(self:_historyfile()), "\n",
         "export NETSURF_INJECT_FILE=", q(self:_injectfile()), "\n",
         "export NETSURF_FIELD_TEXT=", q(self:_fieldtextfile()), "\n",
+        "export NETSURF_FULLSCREEN=", ((self.settings and self.settings:readSetting("netsurf_fullscreen") == true) and "1" or "0"), "\n",
         (function() local _ua = self:_userAgent(); return _ua and ("export NETSURF_USER_AGENT=" .. q(_ua) .. "\n") or "" end)(),
         verbose and ("export NETSURF_FIELD_LOG=" .. q(self:_fieldlog()) .. "\n") or "",
         hostsBlock(nsdir, data, hosts_adblock),
@@ -566,7 +629,7 @@ function NS:resume()
     local resume_sh = data .. "/netsurf_resume.sh"
     local dl_list = data .. "/netsurf_downloads.list"
     local hosts_adblock = not (self.settings and self.settings:readSetting("netsurf_hosts_adblock") == false)
-    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 1800
+    local timeout = self.settings and self.settings:readSetting("netsurf_timeout") or 0
     local verbose = self.settings and self.settings:readSetting("netsurf_verbose") == true or false
     local fbink = nsdir .. "/fbink"
     local has_fbink = lfs.attributes(fbink, "mode") == "file"
@@ -579,10 +642,13 @@ function NS:resume()
     sh:write(
         "#!/bin/sh\n",
         verbose and ("echo \"NetSurf folytatás: $(date)\" >> " .. q(log) .. "\n") or "",
+        -- give freed memory back to the system instead of keeping the peak
+        "export MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TOP_PAD_=0\n",
         "export NETSURF_SIGNAL_FILE=", q(self:_signalfile()), "\n",
         "export NETSURF_HISTORY_FILE=", q(self:_historyfile()), "\n",
         "export NETSURF_INJECT_FILE=", q(self:_injectfile()), "\n",
         "export NETSURF_FIELD_TEXT=", q(self:_fieldtextfile()), "\n",
+        "export NETSURF_FULLSCREEN=", ((self.settings and self.settings:readSetting("netsurf_fullscreen") == true) and "1" or "0"), "\n",
         (function() local _ua = self:_userAgent(); return _ua and ("export NETSURF_USER_AGENT=" .. q(_ua) .. "\n") or "" end)(),
         verbose and ("export NETSURF_FIELD_LOG=" .. q(self:_fieldlog()) .. "\n") or "",
         "NSPID=", tostring(pid), "\n",

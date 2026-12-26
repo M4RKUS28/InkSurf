@@ -397,7 +397,10 @@ static const unsigned short kfb_font[95][28] = {
 
 #define KFB_TBAR_H 72          /* a saját eszköztár magassága (fizikai) */
 #define KFB_GUTTER 14          /* bal margó a tartalomnak (zoomnál is marad) */
-#define KFB_RGUT   64          /* jobb oldali oszlop: ▲ PageUp (fent) / ▼ PageDown (lent) */
+#define KFB_RGUT   0           /* right page-up/down column: disabled (0 = off) */
+#define KFB_SB_W   5           /* overlay scroll indicator: thumb width (px) */
+#define KFB_SB_PAD 3           /* gap between thumb and the screen edge */
+#define KFB_SB_HIDE_MS 1500    /* hide the indicator this long after the last scroll */
 
 static int kfb_scrw = 0, kfb_scrh = 0;   /* FIZIKAI kijelzőméret (sáv+gutter együtt) */
 
@@ -408,6 +411,22 @@ volatile sig_atomic_t g_nav_request = 0;           /* 1=vissza 2=előre 3=újrat
 /* oldalon belüli beviteli mezők -> KOReader billentyűzet (a NetSurf saját OSK ki van kapcsolva) */
 volatile sig_atomic_t g_field_click_pending = 0;   /* a user épp mezőbe koppintott (a fő ciklus csökkenti) */
 volatile sig_atomic_t g_field_input_request = 0;   /* mező fókuszba került -> KOReader billentyűzet kell */
+/* scroll state + loading flag published by gui.c (overlay scroll indicator) */
+volatile sig_atomic_t g_kfb_loading = 0;
+volatile sig_atomic_t g_kfb_sb_touch = 0;
+int g_kfb_sb_pos = 0, g_kfb_sb_view = 0, g_kfb_sb_total = 0;
+static int sb_visible = 0;                          /* overlay scroll indicator is on screen */
+/* fullscreen (NETSURF_FULLSCREEN=1): the page uses the whole screen (kfb_top = 0) and the
+ * toolbar is an overlay that a swipe down from the top edge brings up */
+static int kfb_fs = 0;
+static int kfb_top = KFB_TBAR_H;                    /* physical row of the first content line */
+static int tbar_shown = 1;
+static int g_swallow = 0;                           /* this touch only dismissed the toolbar */
+static struct timespec tbar_since;
+#define KFB_FS_EDGE 48             /* a swipe has to start this close to the top edge */
+#define KFB_FS_PULL 60             /* ...and travel this far down to bring up the toolbar */
+#define KFB_FS_HIDE_MS 8000        /* overlay toolbar hides itself after this long */
+#define KFB_TB_ZONE ((!kfb_fs || tbar_shown) ? KFB_TBAR_H : 0)
 volatile sig_atomic_t g_inject_request = 0;        /* folytatás után a beírt szöveget injektálni kell a mezőbe */
 
 /* gomb-azonosítók */
@@ -515,7 +534,9 @@ static int kindle_initialise(nsfb_t *nsfb)
     struct fb_var_screeninfo vinfo;
     struct fb_fix_screeninfo finfo;
     const char *dev = getenv("FRAMEBUFFER");
+    const char *fs = getenv("NETSURF_FULLSCREEN");
     if (dev == NULL) dev = "/dev/fb0";
+    if (fs != NULL && fs[0] == '1') { kfb_fs = 1; kfb_top = 0; tbar_shown = 0; }
 
     kfb_fd = open(dev, O_RDWR);
     if (kfb_fd == -1) return -1;
@@ -550,7 +571,7 @@ static int kindle_initialise(nsfb_t *nsfb)
               ch_r, ch_g, ch_b, ch_a, vinfo.red.offset, vinfo.green.offset, vinfo.blue.offset);
     }
     nsfb->width  = vinfo.xres - KFB_GUTTER - KFB_RGUT;   /* jobb oldali lapozó-oszlopnak is hely */
-    nsfb->height = vinfo.yres - KFB_TBAR_H;
+    nsfb->height = vinfo.yres - kfb_top;
     nsfb->format = NSFB_FMT_ABGR8888;
     select_plotters(nsfb);               /* bpp = 32 */
     nsfb->linelen = nsfb->width * 4;
@@ -577,13 +598,14 @@ static int kindle_set_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_fo
 {
     UNUSED(format);
     if (width > 0)  { kfb_scrw = width;  nsfb->width  = width  - KFB_GUTTER; }
-    if (height > 0) { kfb_scrh = height; nsfb->height = height - KFB_TBAR_H; }
+    if (height > 0) { kfb_scrh = height; nsfb->height = height - kfb_top; }
     nsfb->format = NSFB_FMT_ABGR8888;    /* mindig 32bpp-t rajzoltatunk */
     select_plotters(nsfb);
     return 0;
 }
 
 /* a megrajzolt (32bpp) terület szürkévé alakítása és kiírása a 8bpp framebufferbe */
+static void kfb_fill(int x, int y, int w, int h, uint8_t v);
 static int kindle_update(nsfb_t *nsfb, nsfb_bbox_t *box)
 {
     int x, y, x0, y0, x1, y1;
@@ -596,10 +618,14 @@ static int kindle_update(nsfb_t *nsfb, nsfb_bbox_t *box)
     if (y1 > nsfb->height) y1 = nsfb->height;
 
     if (x1 <= x0 || y1 <= y0) return 0;
+    if (kfb_fs && tbar_shown) {          /* the overlay toolbar covers these rows */
+        if (y0 < KFB_TBAR_H) y0 = KFB_TBAR_H;
+        if (y1 <= y0) return 0;
+    }
 
     for (y = y0; y < y1; y++) {
         const uint32_t *src = (const uint32_t *)(nsfb->ptr + (size_t)y * nsfb->linelen);
-        uint8_t *dst = kfb_mem + (size_t)(y + KFB_TBAR_H) * kfb_linelen; /* fizikai sor (sáv alatt) */
+        uint8_t *dst = kfb_mem + (size_t)(y + kfb_top) * kfb_linelen; /* fizikai sor (sáv alatt) */
         if (x0 == 0) { int gi; for (gi = 0; gi < KFB_GUTTER; gi++) kfb_store(dst + (size_t)gi * kfb_bytespp, 0xFF); } /* bal gutter fehér */
         for (x = x0; x < x1; x++) {
             uint32_t p = src[x];
@@ -615,13 +641,15 @@ static int kindle_update(nsfb_t *nsfb, nsfb_bbox_t *box)
         }
     }
 
+    if (kfb_fs && !tbar_shown && g_kfb_loading && y0 < 4)
+        kfb_fill(0, 0, kfb_scrw, 4, 0x00);            /* fullscreen: loading line at the top edge */
     /* a megrajzolt régió azonnali e-ink frissítése (nincs külső pollozó hurok) */
     if (mtk_ok) {
         int big = ((x1 - x0) * (y1 - y0)) > (nsfb->width * nsfb->height / 2);
         int ux = (x0 == 0) ? 0 : (x0 + KFB_GUTTER);
         int uw = (x0 == 0) ? ((x1 - x0) + KFB_GUTTER) : (x1 - x0);
         /* nagy terület (oldalbetöltés) -> teljes, tiszta frissítés; kicsi -> gyors részleges */
-        if (epdc_send(ux, y0 + KFB_TBAR_H, uw, y1 - y0, 0, big) < 0) {
+        if (epdc_send(ux, y0 + kfb_top, uw, y1 - y0, 0, big) < 0) {
             if (!mtk_logged) { ktlog("EPDC update (%s) HIBA (errno=%d) -> marad az fbink hurok", epdc_is_mxc ? "mxc" : "mtk", errno); mtk_logged = 1; }
             mtk_ok = 0;   /* nem megy: marad az fbink tartalék */
         } else if (!mtk_logged) {
@@ -730,6 +758,7 @@ static void draw_toolbar(nsfb_t *nsfb, int do_update)
     int urlx0 = xrel + bw/2 + 18, urlx1 = xread - bw/2 - 18;
     UNUSED(nsfb);
     if (kfb_mem == NULL) return;
+    if (kfb_fs && !tbar_shown) return;
     kfb_fill(0, 0, kfb_scrw, KFB_TBAR_H, 0xFF);            /* fehér háttér */
     kfb_fill(0, KFB_TBAR_H - 2, kfb_scrw, 2, 0x40);        /* alsó szegély */
     kfb_btnbox(xback, cy, bw); kfb_btnbox(xfwd, cy, bw); kfb_btnbox(xrel, cy, bw);
@@ -742,6 +771,7 @@ static void draw_toolbar(nsfb_t *nsfb, int do_update)
     kfb_line(xclose - 13, cy - 13, xclose + 13, cy + 13, 0x00, 3);  /* ✕ bezár */
     kfb_line(xclose + 13, cy - 13, xclose - 13, cy + 13, 0x00, 3);
     kfb_text(urlx0, (KFB_TBAR_H - KFB_FONT_CH) / 2, g_toolbar_url, urlx1);
+    if (g_kfb_loading) kfb_fill(urlx0, KFB_TBAR_H - 9, urlx1 - urlx0, 4, 0x00);  /* page is loading */
     if (do_update) kfb_mtk_update(0, 0, kfb_scrw, KFB_TBAR_H, 0);
 }
 
@@ -781,7 +811,7 @@ static void full_reblit(nsfb_t *nsfb)
     if (kfb_mem == NULL || nsfb->ptr == NULL) return;
     for (y = 0; y < nsfb->height; y++) {
         const uint32_t *src = (const uint32_t *)(nsfb->ptr + (size_t)y * nsfb->linelen);
-        uint8_t *dst = kfb_mem + (size_t)(y + KFB_TBAR_H) * kfb_linelen;
+        uint8_t *dst = kfb_mem + (size_t)(y + kfb_top) * kfb_linelen;
         int gi; for (gi = 0; gi < KFB_GUTTER; gi++) kfb_store(dst + (size_t)gi * kfb_bytespp, 0xFF);
         for (x = 0; x < nsfb->width; x++) {
             uint32_t p = src[x];
@@ -799,10 +829,85 @@ static void full_reblit(nsfb_t *nsfb)
     draw_toolbar(nsfb, 0);                       /* a sávot is újrarajzoljuk */
     draw_sidebar(nsfb, 0);                       /* a jobb oldali lapozó-oszlop */
     kfb_mtk_update(0, 0, kfb_scrw, kfb_scrh, 1); /* egyetlen teljes, tiszta frissítés */
+    sb_visible = 0;
+}
+
+/* ---- thin overlay scroll indicator: only on the physical framebuffer, shown while
+ * scrolling and removed again KFB_SB_HIDE_MS after the last scroll step ---- */
+static struct timespec sb_last;
+static void sb_restore(nsfb_t *nsfb)
+{
+    nsfb_bbox_t b;
+    b.x0 = nsfb->width - (KFB_SB_W + KFB_SB_PAD); b.x1 = nsfb->width;
+    b.y0 = 0; b.y1 = nsfb->height;
+    kindle_update(nsfb, &b);            /* content pixels back + e-ink refresh of the strip */
+}
+static void sb_show(nsfb_t *nsfb)
+{
+    int track = nsfb->height - 8, th, ty, x, i;
+    int range = g_kfb_sb_total - g_kfb_sb_view;
+    if (kfb_mem == NULL || g_kfb_sb_view <= 0 || range <= 0) {
+        if (sb_visible) { sb_visible = 0; sb_restore(nsfb); }
+        return;
+    }
+    th = (int)((long long)track * g_kfb_sb_view / g_kfb_sb_total);
+    if (th < 48) th = 48;
+    if (th > track) th = track;
+    ty = (int)((long long)(track - th) * g_kfb_sb_pos / range);
+    if (ty < 0) ty = 0;
+    if (ty > track - th) ty = track - th;
+    ty += kfb_top + 4;
+    x = KFB_GUTTER + nsfb->width - KFB_SB_W - KFB_SB_PAD;
+    if (sb_visible) {                   /* wipe the old thumb (memory only) */
+        int ox = nsfb->width - (KFB_SB_W + KFB_SB_PAD), yy, xx;
+        for (yy = 0; yy < nsfb->height; yy++) {
+            const uint32_t *src = (const uint32_t *)(nsfb->ptr + (size_t)yy * nsfb->linelen);
+            for (xx = ox; xx < nsfb->width; xx++) {
+                uint32_t p = src[xx];
+                kfb_px(xx + KFB_GUTTER, yy + kfb_top,
+                       (uint8_t)(((p & 0xFF) * 77 + ((p >> 8) & 0xFF) * 151 + ((p >> 16) & 0xFF) * 28) >> 8));
+            }
+        }
+    }
+    kfb_fill(x, ty + 2, KFB_SB_W, th - 4, 0x30);
+    for (i = 0; i < 2; i++) {           /* rounded ends */
+        kfb_fill(x + (2 - i), ty + i, KFB_SB_W - 2 * (2 - i), 1, 0x30);
+        kfb_fill(x + (2 - i), ty + th - 1 - i, KFB_SB_W - 2 * (2 - i), 1, 0x30);
+    }
+    kfb_mtk_update(x, kfb_top, KFB_SB_W + KFB_SB_PAD, nsfb->height, 0);
+    sb_visible = 1;
+    clock_gettime(CLOCK_MONOTONIC, &sb_last);
+}
+static void sb_tick(nsfb_t *nsfb)
+{
+    if (g_kfb_sb_touch) { g_kfb_sb_touch = 0; sb_show(nsfb); return; }
+    if (sb_visible) {
+        struct timespec now; long ms;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ms = (now.tv_sec - sb_last.tv_sec) * 1000L + (now.tv_nsec - sb_last.tv_nsec) / 1000000L;
+        if (ms >= KFB_SB_HIDE_MS) { sb_visible = 0; sb_restore(nsfb); }
+    }
+}
+
+static void tbar_hide(nsfb_t *nsfb)
+{
+    nsfb_bbox_t b;
+    if (!kfb_fs || !tbar_shown) return;
+    tbar_shown = 0;
+    b.x0 = 0; b.x1 = nsfb->width; b.y0 = 0; b.y1 = KFB_TBAR_H;
+    kindle_update(nsfb, &b);            /* page pixels back under the toolbar */
+}
+static void tbar_show(nsfb_t *nsfb)
+{
+    if (!kfb_fs || tbar_shown) return;
+    tbar_shown = 1;
+    clock_gettime(CLOCK_MONOTONIC, &tbar_since);
+    draw_toolbar(nsfb, 1);
 }
 
 static void minimize_self(nsfb_t *nsfb, int reason)
 {
+    if (kfb_fs) tbar_shown = 0;         /* come back in fullscreen */
     const char *sig = getenv("NETSURF_SIGNAL_FILE");
     if (sig != NULL && sig[0] != 0) {
         FILE *f = fopen(sig, "w");
@@ -995,6 +1100,11 @@ static void ts_process_frame(nsfb_t *nsfb)
         g_last_x = sx;  g_last_y = sy;
         g_moved = 0; g_scrolling = 0; g_scroll_accum = 0; g_scroll_accx = 0;
         g_min_fired = 0;
+        g_swallow = 0;
+        if (kfb_fs && tbar_shown) {
+            if (sy >= KFB_TBAR_H) { tbar_hide(nsfb); g_swallow = 1; }   /* touching the page dismisses the toolbar */
+            else clock_gettime(CLOCK_MONOTONIC, &tbar_since);
+        }
     }
 
     /* mozgás lenyomott ujjal */
@@ -1004,7 +1114,16 @@ static void ts_process_frame(nsfb_t *nsfb)
         g_moved += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
 
         /* eszköztárból lefelé húzás -> minimalizálás (és a KOReader menü megnyitása) */
-        if (!g_min_fired && g_start_y < KFB_TBAR_H) {
+        /* fullscreen, toolbar hidden: swipe down from the top edge brings it up */
+        if (kfb_fs && !tbar_shown && !g_min_fired && !g_scrolling && g_start_y < KFB_FS_EDGE) {
+            int ddown = sy - g_start_y;
+            int dhoriz = sx - g_start_x; if (dhoriz < 0) dhoriz = -dhoriz;
+            if (ddown >= KFB_FS_PULL && ddown > dhoriz) {
+                g_min_fired = 1; g_swallow = 1;
+                tbar_show(nsfb);
+            }
+        } else
+        if (!g_min_fired && !g_swallow && g_start_y < KFB_TB_ZONE) {
             int ddown = sy - g_start_y;
             int dhoriz = sx - g_start_x; if (dhoriz < 0) dhoriz = -dhoriz;
             if (ddown >= TOP_DRAG_TRIGGER && ddown > dhoriz) {
@@ -1016,7 +1135,7 @@ static void ts_process_frame(nsfb_t *nsfb)
         }
 
         /* tartalom görgetése CSAK ha a tartalomban (a sáv alatt) kezdtünk */
-        if (g_start_y >= KFB_TBAR_H) {
+        if (g_start_y >= KFB_TB_ZONE && !g_min_fired && !(kfb_fs && !tbar_shown && !g_swallow && !g_scrolling && g_start_y < KFB_FS_EDGE && dy > 0 && sy - g_start_y < KFB_FS_PULL)) {
             if (!g_scrolling && g_moved > TAP_MAX_MOVE) {
                 g_scrolling = 1; g_scroll_accum = 0; g_scroll_accx = 0;
             }
@@ -1044,7 +1163,9 @@ static void ts_process_frame(nsfb_t *nsfb)
 
     /* elengedés */
     if (frame_down == 0 && g_down) {
-        if (g_start_y < KFB_TBAR_H) {
+        if (g_swallow || (kfb_fs && !tbar_shown && !g_scrolling && g_start_y < KFB_FS_EDGE && g_moved > TAP_MAX_MOVE)) {
+            /* this touch only showed or dismissed the overlay toolbar (or was a too short pull) */
+        } else if (g_start_y < KFB_TB_ZONE) {
             /* eszköztár-koppintás (nem húzás): a megfelelő gomb */
             if (!g_scrolling && !g_min_fired) {
                 switch (toolbar_hit(g_start_x)) {
@@ -1061,13 +1182,13 @@ static void ts_process_frame(nsfb_t *nsfb)
         } else if (g_start_x >= kfb_scrw - KFB_RGUT) {
             /* jobb oldali lapozó-oszlop: felső fél = PageUp, alsó fél = PageDown */
             if (!g_scrolling) {
-                int midy = KFB_TBAR_H + (kfb_scrh - KFB_TBAR_H) / 2;
+                int midy = kfb_top + (kfb_scrh - kfb_top) / 2;
                 if (g_start_y < midy) evq_push_key(NSFB_EVENT_KEY_DOWN, NSFB_KEY_PAGEUP);
                 else                  evq_push_key(NSFB_EVENT_KEY_DOWN, NSFB_KEY_PAGEDOWN);
             }
         } else if (!g_scrolling) {
             /* tartalmi koppintás -> kattintás (gutter/sáv eltolással) */
-            int cx = g_start_x - KFB_GUTTER, cy = g_start_y - KFB_TBAR_H;
+            int cx = g_start_x - KFB_GUTTER, cy = g_start_y - kfb_top;
             if (cx < 0) cx = 0;
             if (cx > nsfb->width - 1)  cx = nsfb->width - 1;
             if (cy < 0) cy = 0;
@@ -1107,10 +1228,17 @@ static bool kindle_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
     if (g_toolbar_url_dirty) {
         g_toolbar_url_dirty = 0;
         draw_toolbar(nsfb, 1);
+        if (kfb_fs && !tbar_shown) {     /* fullscreen: loading line at the top edge */
+            nsfb_bbox_t b; b.x0 = 0; b.x1 = nsfb->width; b.y0 = 0; b.y1 = 4;
+            if (g_kfb_loading) { kfb_fill(0, 0, kfb_scrw, 4, 0x00); kfb_mtk_update(0, 0, kfb_scrw, 4, 0); }
+            else kindle_update(nsfb, &b);
+        }
     }
 
     /* a jobb oldali lapozó-oszlopot egyszer kirajzoljuk (a tartalom sosem írja felül) */
     { static int sb_once = 0; if (!sb_once) { sb_once = 1; draw_sidebar(nsfb, 1); } }
+
+    sb_tick(nsfb);   /* overlay scroll indicator: show while scrolling, hide afterwards */
 
     /* oldalon belüli mező fókuszba került -> KOReader billentyűzet overlay (a böngésző
      *  a háttérben marad, az ablak rárajzolódik), majd a beírt szöveget injektáljuk */
@@ -1134,6 +1262,9 @@ static bool kindle_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
             long ms = (now.tv_sec - s_last_tbar.tv_sec) * 1000L
                     + (now.tv_nsec - s_last_tbar.tv_nsec) / 1000000L;
             if (ms >= 2500) { draw_toolbar(nsfb, 1); s_last_tbar = now; }
+            if (kfb_fs && tbar_shown && !g_down &&
+                (now.tv_sec - tbar_since.tv_sec) * 1000L + (now.tv_nsec - tbar_since.tv_nsec) / 1000000L >= KFB_FS_HIDE_MS)
+                tbar_hide(nsfb);
         }
     }
 
@@ -1836,8 +1967,16 @@ h3 = ("\t{ const char *_u = nsurl_access(url);\n"
       "\t  strncpy(g_toolbar_url, _u ? _u : \"\", sizeof(g_toolbar_url) - 1);\n"
       "\t  g_toolbar_url[sizeof(g_toolbar_url) - 1] = 0; g_toolbar_url_dirty = 1;\n"
       "\t  { const char *_hf = getenv(\"NETSURF_HISTORY_FILE\");\n"
+      "\t    static char _last[1024];\n"
       "\t    if (_hf != NULL && _hf[0] != 0 && _u != NULL && _u[0] != 0 && strncmp(_u, \"about:\", 6) != 0) {\n"
-      "\t      FILE *_h = fopen(_hf, \"a\"); if (_h != NULL) { fputs(_u, _h); fputc('\\n', _h); fclose(_h); } } } }\n"
+      "\t      FILE *_h = fopen(_hf, \"a\");\n"
+      "\t      if (_h != NULL) {\n"
+      "\t        size_t _l = strlen(_u);\n"
+      "\t        fseek(_h, 0, SEEK_END);\n"
+      "\t        /* a page reloading itself is written once; an emptied file starts again */\n"
+      "\t        if (ftell(_h) <= 0 || _l >= sizeof(_last) || strcmp(_u, _last) != 0) { fputs(_u, _h); fputc('\\n', _h); }\n"
+      "\t        fclose(_h);\n"
+      "\t        if (_l < sizeof(_last)) memcpy(_last, _u, _l + 1); else _last[0] = 0; } } } }\n"
       "\tif (g->url != NULL) fbtk_set_text(g->url, nsurl_access(url));\n")
 s = s.replace(a3, h3, 1)
 
@@ -1846,6 +1985,29 @@ sys.stderr.write("Sajat eszkoztar patch beszurva a gui.c-be\n")
 PYTB
 grep -q "g_nav_request" "$SRC/netsurf/frontends/framebuffer/gui.c" \
   && echo "   saját eszköztár (gui.c) patch OK" || { echo "HIBA: saját eszköztár patch nem sikerült"; exit 1; }
+
+# 2o) Low-memory device: a page that refreshes itself (meta refresh to its own URL) must not
+#     add a history entry per reload, and history entries get no rendered thumbnail
+#     (the framebuffer front end never shows them; rendering one redraws the whole page).
+python3 - "$SRC/netsurf/desktop/browser_window.c" "$SRC/netsurf/desktop/browser_history.c" <<'PYHIST'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = ("\tif ((url == NULL) || (nsurl_compare(url, refresh, NSURL_COMPLETE))) {\n"
+       "\t\tflags |= BW_NAVIGATE_HISTORY;\n")
+new = ("\tif (url == NULL) {\n"
+       "\t\tflags |= BW_NAVIGATE_HISTORY;\n")
+if old not in s:
+    sys.stderr.write("HIST-PATCH: refresh anchor not found\n"); sys.exit(2)
+open(p, "w").write(s.replace(old, new, 1))
+p = sys.argv[2]; s = open(p).read()
+old = ("\tentry->page.bitmap = guit->bitmap->create(\n"
+       "\t\t\tLOCAL_HISTORY_WIDTH, LOCAL_HISTORY_HEIGHT,\n"
+       "\t\t\tBITMAP_CLEAR | BITMAP_OPAQUE);\n")
+if old not in s:
+    sys.stderr.write("HIST-PATCH: thumbnail anchor not found\n"); sys.exit(2)
+open(p, "w").write(s.replace(old, "\tentry->page.bitmap = NULL;\n", 1))
+PYHIST
+echo "   history patch OK"
 
 # 2p) User-Agent felülírása környezeti változóból (NETSURF_USER_AGENT), hogy a plugin
 #     beállításból váltható legyen (pl. Firefox/Chrome UA a jobb oldalkompatibilitásért).
@@ -1873,6 +2035,47 @@ open(p, "w").write(s)
 sys.stderr.write("useragent.c: NETSURF_USER_AGENT env override beszurva\n")
 PYUA
 grep -q "NETSURF_USER_AGENT" "$SRC/netsurf/utils/useragent.c" && echo "   UA env-override OK" || { echo "HIBA: UA patch nem sikerult"; exit 1; }
+
+# 2p2) No fbtk scrollbars / status bar: the page gets the full window. The scroll position
+#      is published to the kindle surface, which draws a thin auto-hiding overlay indicator;
+#      page loading is shown as a line under the URL in our own toolbar.
+python3 - "$SRC/netsurf/frontends/framebuffer/gui.c" <<'PYSB'
+import sys
+p = sys.argv[1]; s = open(p).read()
+def rep(old, new):
+    global s
+    if s.count(old) != 1:
+        sys.stderr.write("SB-PATCH ERROR: anchor not found exactly once: %r\n" % old[:60]); sys.exit(2)
+    s = s.replace(old, new)
+rep("static bool fb_complete = false;\n",
+    "static bool fb_complete = false;\n"
+    "#include <signal.h>\n"
+    "extern volatile sig_atomic_t g_kfb_loading;\n"
+    "extern volatile sig_atomic_t g_kfb_sb_touch;\n"
+    "extern int g_kfb_sb_pos, g_kfb_sb_view, g_kfb_sb_total;\n"
+    "extern volatile sig_atomic_t g_toolbar_url_dirty;\n")
+rep("\tif (bwidget->pan_required) {\n\t\tfb_pan(widget, bwidget, gw->bw);\n\t}\n",
+    "\tif (bwidget->pan_required) {\n\t\tfb_pan(widget, bwidget, gw->bw);\n\t}\n"
+    "\t{ int _w = 0, _h = 0;\n"
+    "\t  browser_window_get_extents(gw->bw, true, &_w, &_h);\n"
+    "\t  g_kfb_sb_view = fbtk_get_height(widget); g_kfb_sb_total = _h;\n"
+    "\t  if (bwidget->scrolly != g_kfb_sb_pos) { g_kfb_sb_pos = bwidget->scrolly; g_kfb_sb_touch = 1; }\n"
+    "\t}\n")
+rep("\tcreate_browser_widget(gw, toolbar_height, nsoption_int(fb_furniture_size));\n",
+    "\tfbtk_set_mapping(gw->status, false);\n"
+    "\tfbtk_set_mapping(gw->hscroll, false);\n"
+    "\tfbtk_set_mapping(gw->vscroll, false);\n"
+    "\tfbtk_set_mapping(gw->bottom_right, false);\n"
+    "\tcreate_browser_widget(gw, toolbar_height, 0);\n")
+rep("\t\t\twidth - furniture_width,\n\t\t\theight - furniture_width - toolbar_height);\n",
+    "\t\t\twidth,\n\t\t\theight - toolbar_height);\n")
+rep("gui_window_start_throbber(struct gui_window *g)\n{\n\tg->throbber_index = 0;\n",
+    "gui_window_start_throbber(struct gui_window *g)\n{\n\tg->throbber_index = 0;\n\tg_kfb_loading = 1; g_toolbar_url_dirty = 1;\n")
+rep("gui_window_stop_throbber(struct gui_window *gw)\n{\n\tgw->throbber_index = -1;\n",
+    "gui_window_stop_throbber(struct gui_window *gw)\n{\n\tgw->throbber_index = -1;\n\tg_kfb_loading = 0; g_toolbar_url_dirty = 1;\n")
+open(p, "w").write(s)
+print("   scrollbar/status patch OK")
+PYSB
 
 # 2q) Lapozás átfedéssel: a PageUp/PageDown mindig a nézetmagasságnyit görgessen egy
 #     fix átfedéssel (ne maradjon le sor), egységesen minden tartalomra.
