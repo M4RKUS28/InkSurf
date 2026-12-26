@@ -252,7 +252,11 @@ function NS:_execute(launch, dl_list)
         if input then
             if input.opened_devices then
                 for path, _ in pairs(input.opened_devices) do
-                    closed_paths[#closed_paths + 1] = path
+                    -- only real devices: re-opening "fake_events" forks a new event
+                    -- generator each time and the old one is never reaped
+                    if type(path) == "string" and path:sub(1, 11) == "/dev/input/" then
+                        closed_paths[#closed_paths + 1] = path
+                    end
                 end
             end
             if #closed_paths == 0 then closed_paths[1] = "/dev/input/event1" end
@@ -455,6 +459,8 @@ function NS:run(url)
             -- Unicode-ként visszainjektáljuk.
             ch:write("fb_osk:0\n")
             ch:write("block_advertisements:1\n")
+            -- 256 MB device: keep little of earlier pages in RAM
+            ch:write("memory_cache_size:2097152\n")
             local fdir = nsdir .. "/res/fonts/"
             if lfs.attributes(fdir .. "DejaVuSans.ttf", "mode") == "file" then
                 ch:write("fb_face_sans_serif:", fdir, "DejaVuSans.ttf\n")
@@ -530,6 +536,8 @@ function NS:run(url)
         "export FRAMEBUFFER=/dev/fb0\n",
         "export NETSURF_DOWNLOAD_DIR=", q(dl_dir), "\n",
         "export NETSURF_DL_LIST=", q(dl_list), "\n",
+        -- give freed memory back to the system instead of keeping the peak
+        "export MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TOP_PAD_=0\n",
         "export NETSURF_SIGNAL_FILE=", q(self:_signalfile()), "\n",
         "export NETSURF_HISTORY_FILE=", q(self:_historyfile()), "\n",
         "export NETSURF_INJECT_FILE=", q(self:_injectfile()), "\n",
@@ -580,6 +588,8 @@ function NS:resume()
     sh:write(
         "#!/bin/sh\n",
         verbose and ("echo \"NetSurf folytatás: $(date)\" >> " .. q(log) .. "\n") or "",
+        -- give freed memory back to the system instead of keeping the peak
+        "export MALLOC_TRIM_THRESHOLD_=131072 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TOP_PAD_=0\n",
         "export NETSURF_SIGNAL_FILE=", q(self:_signalfile()), "\n",
         "export NETSURF_HISTORY_FILE=", q(self:_historyfile()), "\n",
         "export NETSURF_INJECT_FILE=", q(self:_injectfile()), "\n",
